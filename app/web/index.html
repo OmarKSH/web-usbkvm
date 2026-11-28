@@ -139,6 +139,9 @@
           <button class="mod-latch" data-code="ShiftLeft">Shift</button>
           <button class="mod-latch" data-code="MetaLeft">Meta</button>
         </div>
+        <label style="font-size:12px; display:flex; align-items:center; gap:5px; color:var(--muted);">
+          <input type="checkbox" id="oneShotMods" checked/> Release modifiers after next key
+        </label>
       </div>
 
       <div class="group">
@@ -585,8 +588,22 @@
 
     canvas.addEventListener("click", () => canvas.focus());
     canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+    const MOD_CODES = new Set(["ControlLeft", "ControlRight", "AltLeft", "AltRight", "ShiftLeft", "ShiftRight", "MetaLeft", "MetaRight"]);
+    function clearLatchedModifiers() {
+      if (!latchedCodes.size) return;
+      [...latchedCodes].forEach(c => sendMsg({ type: "key", code: c, down: false }));
+      latchedCodes.clear();
+      syncLatchedUI();
+    }
+
     canvas.addEventListener("keydown", (e) => { e.preventDefault(); sendMsg({ type: "key", code: e.code, down: true }); });
-    canvas.addEventListener("keyup", (e) => { e.preventDefault(); if (!latchedCodes.has(e.code)) sendMsg({ type: "key", code: e.code, down: false }); });
+    canvas.addEventListener("keyup", (e) => {
+      e.preventDefault();
+      if (!latchedCodes.has(e.code)) sendMsg({ type: "key", code: e.code, down: false });
+      if (document.getElementById("oneShotMods").checked && !MOD_CODES.has(e.code)) {
+        clearLatchedModifiers();
+      }
+    });
     canvas.addEventListener("mousemove", (e) => sendMsg({ type: "mouse_move", ...permille(e) }));
     canvas.addEventListener("mousedown", (e) => { e.preventDefault(); sendMsg({ type: "mouse_button", button: mapMouseButton(e.button), down: true }); });
     canvas.addEventListener("mouseup", (e) => { e.preventDefault(); sendMsg({ type: "mouse_button", button: mapMouseButton(e.button), down: false }); });
