@@ -175,6 +175,15 @@
           <div class="row">
             <button id="vScrollUp">Scroll Up</button>
             <button id="vScrollDown">Scroll Down</button>
+            <button id="vCenterCursor" title="Move pointer to center (0.5, 0.5)">Center Pointer</button>
+          </div>
+          <div class="row" style="align-items:center; justify-content:space-between;">
+            <span class="hint">Nudge:</span>
+            <button id="vNudgeLeft" title="Nudge left">←</button>
+            <button id="vNudgeUp" title="Nudge up">↑</button>
+            <button id="vNudgeDown" title="Nudge down">↓</button>
+            <button id="vNudgeRight" title="Nudge right">→</button>
+            <button id="vRelToggle" title="Send step deltas on nudge">Mode: Abs</button>
           </div>
           <div id="vKeyboard" class="vkeys"></div>
         </div>
@@ -665,6 +674,36 @@
     });
     document.getElementById("vScrollUp").addEventListener("click", () => sendMsg({ type: "mouse_wheel", delta: -1 }));
     document.getElementById("vScrollDown").addEventListener("click", () => sendMsg({ type: "mouse_wheel", delta: 1 }));
+
+    let pointerPos = { x: 0.5, y: 0.5 };
+    let relativeNudge = false;
+    const vRelToggle = document.getElementById("vRelToggle");
+    vRelToggle.addEventListener("click", () => {
+      relativeNudge = !relativeNudge;
+      vRelToggle.textContent = relativeNudge ? "Mode: Rel" : "Mode: Abs";
+    });
+
+    function movePointerTo(x, y) {
+      pointerPos = {
+        x: Math.max(0, Math.min(1, x)),
+        y: Math.max(0, Math.min(1, y))
+      };
+      sendMsg({ type: "mouse_move", ...pointerPos });
+    }
+
+    function nudgePointer(dx, dy) {
+      if (relativeNudge) {
+        sendMsg({ type: "mouse_move_rel", dx, dy });
+      } else {
+        movePointerTo(pointerPos.x + dx, pointerPos.y + dy);
+      }
+    }
+
+    document.getElementById("vCenterCursor").addEventListener("click", () => movePointerTo(0.5, 0.5));
+    document.getElementById("vNudgeLeft").addEventListener("click", () => nudgePointer(-0.02, 0));
+    document.getElementById("vNudgeRight").addEventListener("click", () => nudgePointer(0.02, 0));
+    document.getElementById("vNudgeUp").addEventListener("click", () => nudgePointer(0, -0.02));
+    document.getElementById("vNudgeDown").addEventListener("click", () => nudgePointer(0, 0.02));
 
     const VKEYS = [
       ["Esc", "Escape"], ["Tab", "Tab"], ["Bksp", "Backspace"], ["Del", "Delete"],
