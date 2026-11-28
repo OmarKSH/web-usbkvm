@@ -108,6 +108,7 @@
     <label style="font-size:13px; display:flex; align-items:center; gap:5px;">
       <input type="checkbox" id="stretchToggle" /> Fill Stage
     </label>
+    <button id="rotateBtn" title="Rotate display 90 degrees">Rotate: 0°</button>
     <button id="screenshotBtn">Screenshot</button>
     <button id="fullscreenBtn">Fullscreen</button>
     <span id="wsStatus" class="status">WS: disconnected</span>
@@ -209,6 +210,7 @@
     const canvas = document.getElementById("view");
     const sharpToggle = document.getElementById("sharpToggle");
     const stretchToggle = document.getElementById("stretchToggle");
+    const rotateBtn = document.getElementById("rotateBtn");
     const vidStatus = document.getElementById("vidStatus");
     const resStatus = document.getElementById("resStatus");
     const renderFpsEl = document.getElementById("renderFps");
@@ -336,6 +338,13 @@
       }
     }
     setInterval(updateMetrics, 250);
+
+    let rotationDeg = 0;
+    rotateBtn.addEventListener("click", () => {
+      rotationDeg = (rotationDeg + 90) % 360;
+      rotateBtn.textContent = `Rotate: ${rotationDeg}°`;
+      canvas.style.transform = rotationDeg ? `rotate(${rotationDeg}deg)` : "";
+    });
 
     function draw() {
       if (rawVideo.readyState >= 2) {
@@ -543,8 +552,12 @@
 
     function permille(e) {
       const r = canvas.getBoundingClientRect();
-      const x = Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
-      const y = Math.max(0, Math.min(1, (e.clientY - r.top) / Math.max(1, r.height)));
+      const nx = Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
+      const ny = Math.max(0, Math.min(1, (e.clientY - r.top) / Math.max(1, r.height)));
+      if (rotationDeg === 90) return { x: ny, y: 1 - nx };
+      if (rotationDeg === 180) return { x: 1 - nx, y: 1 - ny };
+      if (rotationDeg === 270) return { x: 1 - ny, y: nx };
+      const x = nx, y = ny;
       return { x, y };
     }
 
