@@ -45,6 +45,7 @@
     button:hover { border-color: var(--accent); }
     button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
     button.latched { background: #1e3a8a; border-color: #60a5fa; color: #fff; }
+    button.danger-active { background: #7f1d1d; border-color: #f87171; color: #fff; }
     .status { font-size: 12px; color: var(--muted); margin-left: auto; }
     .badge { padding: 2px 7px; border-radius: 999px; font-size: 11px; border: 1px solid var(--border); }
     .badge.ok { color: #86efac; border-color: #166534; background: rgba(22, 101, 52, 0.25); }
@@ -59,6 +60,7 @@
       padding: 12px;
       flex: 1;
     }
+    .workspace.theater { grid-template-columns: 1fr; }
     @media (max-width: 900px) { .workspace { grid-template-columns: 1fr; } }
     .stage {
       background: #000;
@@ -111,6 +113,7 @@
     <button id="rotateBtn" title="Rotate display 90 degrees">Rotate: 0°</button>
     <button id="screenshotBtn">Screenshot</button>
     <button id="fullscreenBtn">Fullscreen</button>
+    <button id="theaterBtn">Hide Sidebar</button>
     <span id="wsStatus" class="status">WS: disconnected</span>
   </header>
 
@@ -575,6 +578,7 @@
       });
       const names = [...latchedCodes].map(c => MOD_NAMES[c] || c);
       latchedModsEl.textContent = names.length ? names.join("+") : "none";
+      document.getElementById("unstickBtn").classList.toggle("danger-active", latchedCodes.size > 0);
     }
 
     function setLatch(code, active) {
@@ -723,6 +727,14 @@
       a.click();
     });
     document.getElementById("fullscreenBtn").addEventListener("click", () => document.getElementById("stage").requestFullscreen?.());
+    const theaterBtn = document.getElementById("theaterBtn");
+    const workspaceEl = document.querySelector(".workspace");
+    const sidebarEl = document.querySelector(".sidebar");
+    theaterBtn.addEventListener("click", () => {
+      const hidden = sidebarEl.classList.toggle("collapsed");
+      workspaceEl.classList.toggle("theater", hidden);
+      theaterBtn.textContent = hidden ? "Show Sidebar" : "Hide Sidebar";
+    });
 
     connectWS();
     autoStartIfReady().catch(() => {});
