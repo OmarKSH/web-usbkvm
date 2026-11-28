@@ -46,6 +46,9 @@
     button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
     button.latched { background: #1e3a8a; border-color: #60a5fa; color: #fff; }
     .status { font-size: 12px; color: var(--muted); margin-left: auto; }
+    .badge { padding: 2px 7px; border-radius: 999px; font-size: 11px; border: 1px solid var(--border); }
+    .badge.ok { color: #86efac; border-color: #166534; background: rgba(22, 101, 52, 0.25); }
+    .badge.warn { color: #fde047; border-color: #854d0e; background: rgba(133, 77, 14, 0.25); }
     .metrics { display: flex; flex-wrap: wrap; gap: 10px; font-size: 12px; color: var(--muted); }
     .metric strong { color: var(--text); font-weight: 600; }
     .hint { font-size: 11px; color: var(--muted); line-height: 1.4; }
@@ -68,6 +71,7 @@
       overflow: hidden;
     }
     canvas#view { max-width: 100%; max-height: 82vh; display: block; outline: none; }
+    canvas#view:focus { box-shadow: 0 0 0 2px var(--accent); }
     canvas#view.stretch { width: 100%; height: 100%; object-fit: fill; max-height: none; }
     .sidebar {
       background: var(--panel);
@@ -112,6 +116,7 @@
   <div style="padding: 8px 14px 0;">
     <div class="metrics">
       <span class="metric">Video: <strong id="vidStatus">stopped</strong></span>
+      <span class="metric">Input: <span id="focusBadge" class="badge warn">unfocused</span></span>
       <span class="metric">Resolution: <strong id="resStatus">-</strong></span>
       <span class="metric">Render FPS: <strong id="renderFps">0</strong></span>
       <span class="metric">Frame FPS: <strong id="frameFps">0</strong></span>
@@ -199,6 +204,7 @@
     const renderFpsEl = document.getElementById("renderFps");
     const frameFpsEl = document.getElementById("frameFps");
     const latchedModsEl = document.getElementById("latchedMods");
+    const focusBadgeEl = document.getElementById("focusBadge");
 
     let ws = null;
     function connectWS() {
@@ -280,6 +286,21 @@
       rawVideo.requestVideoFrameCallback(onDecodedFrame);
     }
 
+    function checkFrameBlack() {
+      if (!canvas.width || !canvas.height) return false;
+      const samplePx = new Uint8Array(4);
+      const points = [[0.25, 0.25], [0.5, 0.5], [0.75, 0.75], [0.25, 0.75], [0.75, 0.25]];
+      for (const [nx, ny] of points) {
+        gl.readPixels(
+          Math.floor(canvas.width * nx),
+          Math.floor(canvas.height * ny),
+          1, 1, gl.RGBA, gl.UNSIGNED_BYTE, samplePx
+        );
+        if (samplePx[0] > 8 || samplePx[1] > 8 || samplePx[2] > 8) return false;
+      }
+      return true;
+    }
+
     function updateMetrics() {
       const now = performance.now();
       const dt = (now - lastFpsTick) / 1000;
@@ -294,7 +315,9 @@
       }
       if (rawVideo.videoWidth && rawVideo.videoHeight) {
         resStatus.textContent = `${rawVideo.videoWidth}x${rawVideo.videoHeight}`;
-        vidStatus.textContent = rawVideo.paused ? "paused" : "live";
+        if (rawVideo.paused) vidStatus.textContent = "paused";
+        else if (checkFrameBlack()) vidStatus.textContent = "live (black / no signal?)";
+        else vidStatus.textContent = "live";
       } else if (rawVideo.srcObject) {
         vidStatus.textContent = "starting";
       } else {
@@ -554,6 +577,12 @@
       return map[domButton] ?? (domButton + 1);
     }
 
+    function syncFocusBadge() {
+      const focused = document.activeElement === canvas;
+      focusBadgeEl.textContent = focused ? "captured" : "unfocused";
+      focusBadgeEl.className = `badge ${focused ? "ok" : "warn"}`;
+    }
+
     canvas.addEventListener("click", () => canvas.focus());
     canvas.addEventListener("contextmenu", (e) => e.preventDefault());
     canvas.addEventListener("keydown", (e) => { e.preventDefault(); sendMsg({ type: "key", code: e.code, down: true }); });
@@ -562,7 +591,10 @@
     canvas.addEventListener("mousedown", (e) => { e.preventDefault(); sendMsg({ type: "mouse_button", button: mapMouseButton(e.button), down: true }); });
     canvas.addEventListener("mouseup", (e) => { e.preventDefault(); sendMsg({ type: "mouse_button", button: mapMouseButton(e.button), down: false }); });
     canvas.addEventListener("wheel", (e) => { e.preventDefault(); sendMsg({ type: "mouse_wheel", delta: Math.sign(-e.deltaY) }); }, { passive: false });
+    canvas.addEventListener("focus", syncFocusBadge);
+    canvas.addEventListener("blur", syncFocusBadge);
     window.addEventListener("blur", () => { latchedCodes.clear(); syncLatchedUI(); sendMsg({ type: "release_all" }); });
+    syncFocusBadge();
 
     function sendChord(codes, holdMs = 60) {
       codes.forEach(code => sendMsg({ type: "key", code, down: true }));
