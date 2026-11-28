@@ -1,0 +1,646 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>USBKVM Web Console</title>
+  <style>
+    [hidden] { display: none !important; }
+    :root {
+      --bg: #101318;
+      --panel: #181d26;
+      --border: #2b3342;
+      --text: #e6ecf5;
+      --muted: #9aa6b8;
+      --accent: #3b82f6;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, sans-serif;
+      display: flex;
+      flex-direction: column;
+      min-height: 100vh;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      padding: 10px 14px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+    }
+    select, button, textarea {
+      background: #11151c;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 13px;
+    }
+    button { cursor: pointer; }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.latched { background: #1e3a8a; border-color: #60a5fa; color: #fff; }
+    .status { font-size: 12px; color: var(--muted); margin-left: auto; }
+    .metrics { display: flex; flex-wrap: wrap; gap: 10px; font-size: 12px; color: var(--muted); }
+    .metric strong { color: var(--text); font-weight: 600; }
+    .hint { font-size: 11px; color: var(--muted); line-height: 1.4; }
+    .workspace {
+      display: grid;
+      grid-template-columns: 1fr 310px;
+      gap: 12px;
+      padding: 12px;
+      flex: 1;
+    }
+    @media (max-width: 900px) { .workspace { grid-template-columns: 1fr; } }
+    .stage {
+      background: #000;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 360px;
+      overflow: hidden;
+    }
+    canvas#view { max-width: 100%; max-height: 82vh; display: block; outline: none; }
+    canvas#view.stretch { width: 100%; height: 100%; object-fit: fill; max-height: none; }
+    .sidebar {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .vkeys {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 5px;
+    }
+    .vkeys button { padding: 5px 6px; font-size: 11px; }
+    .vkeys button.wide { grid-column: span 2; }
+    .vkeys button.xwide { grid-column: span 4; }
+    .collapsed { display: none; }
+    .group { display: flex; flex-direction: column; gap: 6px; }
+    .group label { font-size: 12px; color: var(--muted); }
+    .row { display: flex; flex-wrap: wrap; gap: 6px; }
+    textarea { width: 100%; min-height: 84px; resize: vertical; font-family: monospace; }
+  </style>
+</head>
+<body>
+  <header>
+    <select id="cameraSelect"></select>
+    <select id="resSelect"></select>
+    <button id="restartVideoBtn" class="primary">Restart Video</button>
+    <label style="font-size:13px; display:flex; align-items:center; gap:5px;">
+      <input type="checkbox" id="sharpToggle" checked /> Terminal Sharpen
+    </label>
+    <label style="font-size:13px; display:flex; align-items:center; gap:5px;">
+      <input type="checkbox" id="stretchToggle" /> Fill Stage
+    </label>
+    <button id="screenshotBtn">Screenshot</button>
+    <button id="fullscreenBtn">Fullscreen</button>
+    <span id="wsStatus" class="status">WS: disconnected</span>
+  </header>
+
+  <div style="padding: 8px 14px 0;">
+    <div class="metrics">
+      <span class="metric">Video: <strong id="vidStatus">stopped</strong></span>
+      <span class="metric">Resolution: <strong id="resStatus">-</strong></span>
+      <span class="metric">Render FPS: <strong id="renderFps">0</strong></span>
+      <span class="metric">Frame FPS: <strong id="frameFps">0</strong></span>
+      <span class="metric">Latched Mods: <strong id="latchedMods">none</strong></span>
+    </div>
+  </div>
+
+  <div class="workspace">
+    <div id="stage" class="stage">
+      <video id="rawVideo" playsinline autoplay muted style="display:none;"></video>
+      <canvas id="view" tabindex="0"></canvas>
+    </div>
+
+    <aside class="sidebar">
+      <div class="group">
+        <label>Hold Modifiers (Toggle Latch)</label>
+        <div class="row">
+          <button class="mod-latch" data-code="ControlLeft">Ctrl</button>
+          <button class="mod-latch" data-code="AltLeft">Alt</button>
+          <button class="mod-latch" data-code="ShiftLeft">Shift</button>
+          <button class="mod-latch" data-code="MetaLeft">Meta</button>
+        </div>
+      </div>
+
+      <div class="group">
+        <label>Shortcuts & Safety</label>
+        <div class="row">
+          <button id="cadBtn">Ctrl+Alt+Del</button>
+          <button id="escBtn">Esc</button>
+          <button id="altTabBtn">Alt+Tab</button>
+          <button id="winBtn">Win/Meta</button>
+          <button id="prtscBtn">PrtSc</button>
+          <button id="unstickBtn">Release All Keys</button>
+        </div>
+      </div>
+
+      <div class="group">
+        <div class="row" style="align-items:center; justify-content:space-between;">
+          <label style="margin:0;">Virtual Mouse & Keyboard</label>
+          <button id="togglePadBtn" style="padding:3px 8px; font-size:11px;">Hide</button>
+        </div>
+        <div id="virtualPad" class="group">
+          <div class="row">
+            <button id="vClickLeft">Left Click</button>
+            <button id="vClickMid">Middle Click</button>
+            <button id="vClickRight">Right Click</button>
+            <button id="vDblClick">Double Click</button>
+          </div>
+          <div class="row">
+            <button id="vScrollUp">Scroll Up</button>
+            <button id="vScrollDown">Scroll Down</button>
+          </div>
+          <div id="vKeyboard" class="vkeys"></div>
+        </div>
+      </div>
+
+      <div class="group">
+        <label for="pasteInput">Type Text as Keystrokes</label>
+        <div class="row" style="align-items:center; justify-content:space-between;">
+          <label for="delaySelect" style="font-size:12px; color:var(--muted);">Key Delay</label>
+          <select id="delaySelect">
+            <option value="10">10 ms (Fast)</option>
+            <option value="25" selected>25 ms (Default)</option>
+            <option value="60">60 ms (Safe)</option>
+          </select>
+        </div>
+        <textarea id="pasteInput" placeholder="Paste commands or text to type..."></textarea>
+        <button id="sendPasteBtn" class="primary">Type Text</button>
+        <span class="hint">Click the video canvas to capture keyboard and mouse input.</span>
+      </div>
+    </aside>
+  </div>
+
+  <script>
+    const WS_URL = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}`;
+    const wsStatus = document.getElementById("wsStatus");
+    const cameraSelect = document.getElementById("cameraSelect");
+    const resSelect = document.getElementById("resSelect");
+    const rawVideo = document.getElementById("rawVideo");
+    const canvas = document.getElementById("view");
+    const sharpToggle = document.getElementById("sharpToggle");
+    const stretchToggle = document.getElementById("stretchToggle");
+    const vidStatus = document.getElementById("vidStatus");
+    const resStatus = document.getElementById("resStatus");
+    const renderFpsEl = document.getElementById("renderFps");
+    const frameFpsEl = document.getElementById("frameFps");
+    const latchedModsEl = document.getElementById("latchedMods");
+
+    let ws = null;
+    function connectWS() {
+      ws = new WebSocket(WS_URL);
+      ws.onopen = () => { wsStatus.textContent = "WS: connected"; };
+      ws.onclose = () => { wsStatus.textContent = "WS: disconnected"; setTimeout(connectWS, 1500); };
+      ws.onerror = () => { wsStatus.textContent = "WS: error"; };
+    }
+    function sendMsg(obj) {
+      if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+    }
+
+    const gl = canvas.getContext("webgl", { preserveDrawingBuffer: true });
+    const vs = `
+      attribute vec2 a_pos; attribute vec2 a_uv; varying vec2 v_uv;
+      void main() { v_uv = a_uv; gl_Position = vec4(a_pos, 0.0, 1.0); }
+    `;
+    const fs = `
+      precision mediump float;
+      uniform sampler2D u_tex; uniform vec2 u_texel; uniform float u_sharp;
+      varying vec2 v_uv;
+      void main() {
+        vec4 c = texture2D(u_tex, v_uv);
+        if (u_sharp > 0.5) {
+          vec4 n = texture2D(u_tex, v_uv + vec2(0.0, -u_texel.y));
+          vec4 s = texture2D(u_tex, v_uv + vec2(0.0,  u_texel.y));
+          vec4 w = texture2D(u_tex, v_uv + vec2(-u_texel.x, 0.0));
+          vec4 e = texture2D(u_tex, v_uv + vec2( u_texel.x, 0.0));
+          c = c * 2.2 - (n + s + w + e) * 0.3;
+        }
+        gl_FragColor = vec4(clamp(c.rgb, 0.0, 1.0), 1.0);
+      }
+    `;
+    function makeShader(type, src) {
+      const sh = gl.createShader(type);
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
+      return sh;
+    }
+    const prog = gl.createProgram();
+    gl.attachShader(prog, makeShader(gl.VERTEX_SHADER, vs));
+    gl.attachShader(prog, makeShader(gl.FRAGMENT_SHADER, fs));
+    gl.linkProgram(prog);
+    gl.useProgram(prog);
+
+    const pBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, pBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, -1,1, 1,-1, 1,1]), gl.STATIC_DRAW);
+    const pLoc = gl.getAttribLocation(prog, "a_pos");
+    gl.enableVertexAttribArray(pLoc);
+    gl.vertexAttribPointer(pLoc, 2, gl.FLOAT, false, 0, 0);
+
+    const uBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, uBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0,1, 1,1, 0,0, 0,0, 1,1, 1,0]), gl.STATIC_DRAW);
+    const uLoc = gl.getAttribLocation(prog, "a_uv");
+    gl.enableVertexAttribArray(uLoc);
+    gl.vertexAttribPointer(uLoc, 2, gl.FLOAT, false, 0, 0);
+
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+
+    const texelLoc = gl.getUniformLocation(prog, "u_texel");
+    const sharpLoc = gl.getUniformLocation(prog, "u_sharp");
+
+    let renderFrames = 0;
+    let decodedFrames = 0;
+    let lastFpsTick = performance.now();
+
+    if (typeof rawVideo.requestVideoFrameCallback === "function") {
+      const onDecodedFrame = () => {
+        decodedFrames++;
+        rawVideo.requestVideoFrameCallback(onDecodedFrame);
+      };
+      rawVideo.requestVideoFrameCallback(onDecodedFrame);
+    }
+
+    function updateMetrics() {
+      const now = performance.now();
+      const dt = (now - lastFpsTick) / 1000;
+      if (dt >= 0.5) {
+        renderFpsEl.textContent = String(Math.round(renderFrames / dt));
+        frameFpsEl.textContent = typeof rawVideo.requestVideoFrameCallback === "function"
+          ? String(Math.round(decodedFrames / dt))
+          : renderFpsEl.textContent;
+        renderFrames = 0;
+        decodedFrames = 0;
+        lastFpsTick = now;
+      }
+      if (rawVideo.videoWidth && rawVideo.videoHeight) {
+        resStatus.textContent = `${rawVideo.videoWidth}x${rawVideo.videoHeight}`;
+        vidStatus.textContent = rawVideo.paused ? "paused" : "live";
+      } else if (rawVideo.srcObject) {
+        vidStatus.textContent = "starting";
+      } else {
+        vidStatus.textContent = "stopped";
+        resStatus.textContent = "-";
+      }
+    }
+    setInterval(updateMetrics, 250);
+
+    function draw() {
+      if (rawVideo.readyState >= 2) {
+        if (canvas.width !== rawVideo.videoWidth || canvas.height !== rawVideo.videoHeight) {
+          canvas.width = rawVideo.videoWidth || 1280;
+          canvas.height = rawVideo.videoHeight || 720;
+          gl.viewport(0, 0, canvas.width, canvas.height);
+        }
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, rawVideo);
+        gl.uniform2f(texelLoc, 1.0 / canvas.width, 1.0 / canvas.height);
+        gl.uniform1f(sharpLoc, sharpToggle.checked ? 1.0 : 0.0);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+        renderFrames++;
+      }
+      requestAnimationFrame(draw);
+    }
+    requestAnimationFrame(draw);
+
+    const RES_PRESETS = [
+      { label: "Auto / Native", w: null, h: null },
+      // { label: "1920x1080", w: 1920, h: 1080 },
+      // { label: "1280x720", w: 1280, h: 720 },
+      // { label: "1024x768", w: 1024, h: 768 }
+    ];
+    // RES_PRESETS.forEach((p, idx) => {
+    //   const opt = document.createElement("option");
+    //   opt.value = String(idx);
+    //   opt.textContent = p.label;
+    //   resSelect.appendChild(opt);
+    // });
+
+    stretchToggle.addEventListener("change", () => {
+      canvas.classList.toggle("stretch", stretchToggle.checked);
+    });
+
+    const PROBE_MODES = [
+      [3840, 2160],
+      [2560, 1440],
+      [1920, 1080],
+      [1600, 900],
+      [1366, 768],
+      [1280, 1024],
+      [1280, 720],
+      [1024, 768],
+      [800, 600],
+      [640, 480]
+    ];
+
+    async function populateSupportedResolutions(track) {
+      const prevVal = resSelect.value;
+      const found = [];
+      const settings = track.getSettings ? track.getSettings() : {};
+      if (settings.width && settings.height) {
+        found.push({ label: `${settings.width}x${settings.height} (Current)`, w: settings.width, h: settings.height });
+      }
+
+      const caps = track.getCapabilities ? track.getCapabilities() : {};
+      const maxW = caps.width?.max || 3840;
+      const maxH = caps.height?.max || 2160;
+
+      for (const [w, h] of PROBE_MODES) {
+        if (w > maxW || h > maxH) continue;
+        if (found.some(m => m.w === w && m.h === h)) continue;
+        try {
+          await track.applyConstraints({ width: { exact: w }, height: { exact: h } });
+          const s = track.getSettings ? track.getSettings() : {};
+          const rw = s.width || w;
+          const rh = s.height || h;
+          if (!found.some(m => m.w === rw && m.h === rh)) {
+            found.push({ label: `${rw}x${rh}`, w: rw, h: rh });
+          }
+        } catch (_) {
+          // Mode not supported by this capture stream/device
+        }
+      }
+
+      if (settings.width && settings.height) {
+        try {
+          await track.applyConstraints({ width: { exact: settings.width }, height: { exact: settings.height } });
+        } catch (_) {}
+      }
+
+      RES_PRESETS.length = 0;
+      RES_PRESETS.push({ label: "Auto / Native", w: null, h: null }, ...found);
+      resSelect.innerHTML = "";
+      RES_PRESETS.forEach((p, idx) => {
+        const opt = document.createElement("option");
+        opt.value = String(idx);
+        opt.textContent = p.label;
+        resSelect.appendChild(opt);
+      });
+      if (prevVal && resSelect.options[Number(prevVal)]) {
+        resSelect.value = prevVal;
+      }
+    }
+
+    function buildVideoConstraint(deviceId, preset) {
+      const c = {};
+      if (deviceId) c.deviceId = { exact: deviceId };
+      if (preset && preset.w && preset.h) {
+        c.width = { exact: preset.w };
+        c.height = { exact: preset.h };
+      }
+      return Object.keys(c).length ? c : true;
+    }
+
+    async function probeDeviceResolutions(deviceId) {
+      const prevTrack = rawVideo.srcObject?.getVideoTracks?.()[0];
+      const prevStream = rawVideo.srcObject;
+      const tempStream = await navigator.mediaDevices.getUserMedia({
+        video: deviceId ? { deviceId: { exact: deviceId } } : true,
+        audio: false
+      });
+      const tempTrack = tempStream.getVideoTracks()[0];
+      try {
+        if (tempTrack) {
+          await populateSupportedResolutions(tempTrack);
+        }
+      } finally {
+        tempStream.getTracks().forEach(t => t.stop());
+        if (prevStream && prevTrack && prevTrack.readyState === "live" && prevStream !== tempStream) {
+          rawVideo.srcObject = prevStream;
+        }
+      }
+    }
+
+    async function startOrApplyVideo(forceRestart = false) {
+      const id = cameraSelect.value || undefined;
+      const preset = RES_PRESETS[Number(resSelect.value) || 0] || RES_PRESETS[0];
+      const existingTrack = rawVideo.srcObject?.getVideoTracks?.()[0];
+
+      if (!forceRestart && existingTrack && existingTrack.readyState === "live") {
+        try {
+          if (preset.w && preset.h) {
+            await existingTrack.applyConstraints({
+              width: { exact: preset.w },
+              height: { exact: preset.h }
+            });
+            return;
+          }
+        } catch (_) {
+          // Fall through to restarting getUserMedia when applyConstraints isn't supported for the mode
+        }
+      }
+
+      if (existingTrack) {
+        existingTrack.stop();
+      }
+      rawVideo.srcObject = await navigator.mediaDevices.getUserMedia({
+        video: buildVideoConstraint(id, preset),
+        audio: false
+      });
+      await rawVideo.play();
+      const newTrack = rawVideo.srcObject?.getVideoTracks?.()[0];
+      if (newTrack && forceRestart) {
+        await populateSupportedResolutions(newTrack);
+      }
+      await refreshCams();
+    }
+
+    async function refreshCams() {
+      const prevId = cameraSelect.value;
+      const devs = await navigator.mediaDevices.enumerateDevices();
+      cameraSelect.innerHTML = '';
+      devs.filter(d => d.kind === "videoinput" && /usbkvm|ms2109|capture|hdmi|usb/i.test(d.label)).forEach((c, i) => {
+        const o = document.createElement("option");
+        o.value = c.deviceId;
+        o.textContent = c.label || `Video Device ${i + 1}`;
+        cameraSelect.appendChild(o);
+      });
+      if (prevId && [...cameraSelect.options].some(o => o.value === prevId)) {
+        cameraSelect.value = prevId;
+      }
+    }
+
+    async function autoStartIfReady() {
+      await refreshCams();
+      if (!cameraSelect.value) {
+        const promptStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+        promptStream.getTracks().forEach(t => t.stop());
+        await refreshCams();
+      } else {
+        await probeDeviceResolutions(cameraSelect.value);
+        await startOrApplyVideo(true);
+      }
+    }
+
+    document.getElementById("restartVideoBtn").addEventListener("click", autoStartIfReady);
+
+    cameraSelect.addEventListener("change", async () => {
+      const id = cameraSelect.value || undefined;
+      if (!id) return;
+      await probeDeviceResolutions(id);
+      if (rawVideo.srcObject) {
+        await startOrApplyVideo(true);
+      }
+    });
+
+    resSelect.addEventListener("change", async () => {
+      if (rawVideo.srcObject) {
+        await startOrApplyVideo(false);
+      }
+    });
+
+    function permille(e) {
+      const r = canvas.getBoundingClientRect();
+      const x = Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
+      const y = Math.max(0, Math.min(1, (e.clientY - r.top) / Math.max(1, r.height)));
+      return { x, y };
+    }
+
+    const latchedCodes = new Set();
+    const MOD_NAMES = {
+      ControlLeft: "Ctrl",
+      AltLeft: "Alt",
+      ShiftLeft: "Shift",
+      MetaLeft: "Meta"
+    };
+
+    function syncLatchedUI() {
+      document.querySelectorAll(".mod-latch").forEach(btn => {
+        btn.classList.toggle("latched", latchedCodes.has(btn.dataset.code));
+      });
+      const names = [...latchedCodes].map(c => MOD_NAMES[c] || c);
+      latchedModsEl.textContent = names.length ? names.join("+") : "none";
+    }
+
+    function setLatch(code, active) {
+      if (active) {
+        latchedCodes.add(code);
+        sendMsg({ type: "key", code, down: true });
+      } else {
+        latchedCodes.delete(code);
+        sendMsg({ type: "key", code, down: false });
+      }
+      syncLatchedUI();
+    }
+
+    document.querySelectorAll(".mod-latch").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const code = btn.dataset.code;
+        setLatch(code, !latchedCodes.has(code));
+      });
+    });
+
+    function mapMouseButton(domButton) {
+      const map = { 0: 1, 1: 2, 2: 3, 3: 8, 4: 9 };
+      return map[domButton] ?? (domButton + 1);
+    }
+
+    canvas.addEventListener("click", () => canvas.focus());
+    canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+    canvas.addEventListener("keydown", (e) => { e.preventDefault(); sendMsg({ type: "key", code: e.code, down: true }); });
+    canvas.addEventListener("keyup", (e) => { e.preventDefault(); if (!latchedCodes.has(e.code)) sendMsg({ type: "key", code: e.code, down: false }); });
+    canvas.addEventListener("mousemove", (e) => sendMsg({ type: "mouse_move", ...permille(e) }));
+    canvas.addEventListener("mousedown", (e) => { e.preventDefault(); sendMsg({ type: "mouse_button", button: mapMouseButton(e.button), down: true }); });
+    canvas.addEventListener("mouseup", (e) => { e.preventDefault(); sendMsg({ type: "mouse_button", button: mapMouseButton(e.button), down: false }); });
+    canvas.addEventListener("wheel", (e) => { e.preventDefault(); sendMsg({ type: "mouse_wheel", delta: Math.sign(-e.deltaY) }); }, { passive: false });
+    window.addEventListener("blur", () => { latchedCodes.clear(); syncLatchedUI(); sendMsg({ type: "release_all" }); });
+
+    function sendChord(codes, holdMs = 60) {
+      codes.forEach(code => sendMsg({ type: "key", code, down: true }));
+      setTimeout(() => {
+        [...codes].reverse().forEach(code => sendMsg({ type: "key", code, down: false }));
+      }, holdMs);
+    }
+
+    document.getElementById("cadBtn").addEventListener("click", () => sendChord(["ControlLeft", "AltLeft", "Delete"]));
+    document.getElementById("escBtn").addEventListener("click", () => sendChord(["Escape"]));
+    document.getElementById("altTabBtn").addEventListener("click", () => sendChord(["AltLeft", "Tab"]));
+    document.getElementById("winBtn").addEventListener("click", () => sendChord(["MetaLeft"]));
+    document.getElementById("prtscBtn").addEventListener("click", () => sendChord(["PrintScreen"]));
+
+    document.getElementById("unstickBtn").addEventListener("click", () => { latchedCodes.clear(); syncLatchedUI(); sendMsg({ type: "release_all" }); });
+
+    function tapMouseButton(button, holdMs = 45) {
+      sendMsg({ type: "mouse_button", button, down: true });
+      setTimeout(() => sendMsg({ type: "mouse_button", button, down: false }), holdMs);
+    }
+    document.getElementById("vClickLeft").addEventListener("click", () => tapMouseButton(1));
+    document.getElementById("vClickMid").addEventListener("click", () => tapMouseButton(2));
+    document.getElementById("vClickRight").addEventListener("click", () => tapMouseButton(3));
+    document.getElementById("vDblClick").addEventListener("click", () => {
+      tapMouseButton(1, 35);
+      setTimeout(() => tapMouseButton(1, 35), 90);
+    });
+    document.getElementById("vScrollUp").addEventListener("click", () => sendMsg({ type: "mouse_wheel", delta: -1 }));
+    document.getElementById("vScrollDown").addEventListener("click", () => sendMsg({ type: "mouse_wheel", delta: 1 }));
+
+    const VKEYS = [
+      ["Esc", "Escape"], ["Tab", "Tab"], ["Bksp", "Backspace"], ["Del", "Delete"],
+      ["1", "Digit1"], ["2", "Digit2"], ["3", "Digit3"], ["4", "Digit4"],
+      ["5", "Digit5"], ["6", "Digit6"], ["7", "Digit7"], ["8", "Digit8"],
+      ["9", "Digit9"], ["0", "Digit0"], ["-", "Minus"], ["=", "Equal"],
+      ["Q", "KeyQ"], ["W", "KeyW"], ["E", "KeyE"], ["R", "KeyR"],
+      ["T", "KeyT"], ["Y", "KeyY"], ["U", "KeyU"], ["I", "KeyI"],
+      ["O", "KeyO"], ["P", "KeyP"], ["[", "BracketLeft"], ["]", "BracketRight"],
+      ["A", "KeyA"], ["S", "KeyS"], ["D", "KeyD"], ["F", "KeyF"],
+      ["G", "KeyG"], ["H", "KeyH"], ["J", "KeyJ"], ["K", "KeyK"],
+      ["L", "KeyL"], [";", "Semicolon"], ["'", "Quote"], ["Enter", "Enter"],
+      ["Z", "KeyZ"], ["X", "KeyX"], ["C", "KeyC"], ["V", "KeyV"],
+      ["B", "KeyB"], ["N", "KeyN"], ["M", "KeyM"], [",", "Comma"],
+      [".", "Period"], ["/", "Slash"], ["Up", "ArrowUp"], ["Down", "ArrowDown"],
+      ["Left", "ArrowLeft"], ["Right", "ArrowRight"], ["Space", "Space", "wide"]
+    ];
+    const vKeyboardEl = document.getElementById("vKeyboard");
+    VKEYS.forEach(([label, code, cls]) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = label;
+      if (cls) b.classList.add(cls);
+      b.addEventListener("click", () => sendChord([code]));
+      vKeyboardEl.appendChild(b);
+    });
+
+    const togglePadBtn = document.getElementById("togglePadBtn");
+    const virtualPadEl = document.getElementById("virtualPad");
+    togglePadBtn.addEventListener("click", () => {
+      virtualPadEl.hidden = !virtualPadEl.hidden;
+      togglePadBtn.textContent = virtualPadEl.hidden ? "Show" : "Hide";
+    });
+
+    document.getElementById("sendPasteBtn").addEventListener("click", () => {
+      const text = document.getElementById("pasteInput").value;
+      const delayMs = Number(document.getElementById("delaySelect").value) || 25;
+      if (text) sendMsg({ type: "paste", text, delayMs });
+    });
+    document.getElementById("screenshotBtn").addEventListener("click", () => {
+      const a = document.createElement("a");
+      a.download = `usbkvm-${Date.now()}.png`;
+      a.href = canvas.toDataURL("image/png");
+      a.click();
+    });
+    document.getElementById("fullscreenBtn").addEventListener("click", () => document.getElementById("stage").requestFullscreen?.());
+
+    connectWS();
+    autoStartIfReady().catch(() => {});
+  </script>
+</body>
+</html>
