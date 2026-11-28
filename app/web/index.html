@@ -187,7 +187,14 @@
           </select>
         </div>
         <textarea id="pasteInput" placeholder="Paste commands or text to type..."></textarea>
-        <button id="sendPasteBtn" class="primary">Type Text</button>
+        <label style="font-size:12px; display:flex; align-items:center; gap:5px; color:var(--muted);">
+          <input type="checkbox" id="appendEnterToggle" /> Send Enter after text
+        </label>
+        <div class="row">
+          <button id="sendPasteBtn" class="primary" style="flex:1;">Type Text</button>
+          <button id="clipPasteBtn" title="Read from local clipboard and type" class="primary" style="flex:1;">Send Clipboard</button>
+          <button id="clearPasteBtn">Clear</button>
+        </div>
         <span class="hint">Click the video canvas to capture keyboard and mouse input.</span>
       </div>
     </aside>
@@ -675,10 +682,26 @@
       togglePadBtn.textContent = virtualPadEl.hidden ? "Show" : "Hide";
     });
 
-    document.getElementById("sendPasteBtn").addEventListener("click", () => {
-      const text = document.getElementById("pasteInput").value;
+    function triggerTypeText(rawText) {
+      if (!rawText) return;
       const delayMs = Number(document.getElementById("delaySelect").value) || 25;
-      if (text) sendMsg({ type: "paste", text, delayMs });
+      const suffix = document.getElementById("appendEnterToggle").checked ? "\n" : "";
+      sendMsg({ type: "paste", text: rawText + suffix, delayMs });
+    }
+
+    document.getElementById("sendPasteBtn").addEventListener("click", () => {
+      triggerTypeText(document.getElementById("pasteInput").value);
+    });
+    document.getElementById("clipPasteBtn").addEventListener("click", async () => {
+      try {
+        const clip = await navigator.clipboard.readText();
+        if (clip) triggerTypeText(clip);
+      } catch (_) {
+        alert("Clipboard permission denied by browser.");
+      }
+    });
+    document.getElementById("clearPasteBtn").addEventListener("click", () => {
+      document.getElementById("pasteInput").value = "";
     });
     document.getElementById("screenshotBtn").addEventListener("click", () => {
       const a = document.createElement("a");
