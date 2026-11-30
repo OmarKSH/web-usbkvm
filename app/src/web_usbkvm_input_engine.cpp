@@ -174,9 +174,56 @@ namespace usbkvm {
 			{"ContextMenu", 0x65},
 		};
 
+		static double clamp01(double v)
+		{
+			return std::max(0.0, std::min(1.0, v));
+		}
+
 	} // namespace
 
-	KvmInputEngine::KvmInputEngine(UsbKvmDevice &dev) : m_dev(dev) {}
+	KvmInputEngine::KvmInputEngine(UsbKvmDevice *dev) : m_dev(dev) {}
+
+	void KvmInputEngine::set_device(UsbKvmDevice *dev)
+	{
+		std::lock_guard<std::mutex> lk(m_mtx);
+		if (m_dev == dev)
+			return;
+
+		// Flush/release state on the previous device before detaching or switching.
+		if (m_dev != nullptr) {
+			reset_state_locked();
+			send_keyboard_locked();
+			send_mouse_locked(0);
+		}
+
+		m_dev = dev;
+		reset_state_locked();
+		if (m_dev != nullptr) {
+			send_keyboard_locked();
+			send_mouse_locked(0);
+		}
+	}
+
+	bool KvmInputEngine::has_device() const
+	{
+		std::lock_guard<std::mutex> lk(m_mtx);
+		return m_dev != nullptr && m_dev->mcu() != nullptr;
+	}
+
+	void KvmInputEngine::reset_state_locked()
+	{
+		m_keys_pressed.clear();
+		m_mod = Mod::NONE;
+		m_buttons_pressed.clear();
+	}
+
+	void KvmInputEngine::release_device_state()
+	{
+		std::lock_guard<std::mutex> lk(m_mtx);
+		reset_state_locked();
+		send_keyboard_locked();
+		send_mouse_locked(0);
+	}
 
 	void KvmInputEngine::set_key_code(const std::string &code, bool pressed)
 	{
@@ -239,40 +286,53 @@ namespace usbkvm {
 	void KvmInputEngine::set_mouse_pos(double norm_x, double norm_y)
 	{
 		std::lock_guard<std::mutex> lk(m_mtx);
-		m_cursor_x = norm_x;
-		m_cursor_y = norm_y;
+		m_cursor_x = clamp01(norm_x);
+		m_cursor_y = clamp01(norm_y);
+		send_mouse_locked(0);
+	}
+
+	void KvmInputEngine::move_mouse_rel(double dx, double dy)
+	{
+		std::lock_guard<std::mutex> lk(m_mtx);
+		m_cursor_x = clamp01(m_cursor_x + dx);
+		m_cursor_y = clamp01(m_cursor_y + dy);
 		send_mouse_locked(0);
 	}
 
 	void KvmInputEngine::send_scroll(int scroll_delta)
 	{
 		std::lock_guard<std::mutex> lk(m_mtx);
-		send_mouse_locked(static_cast<int8_t>(scroll_delta));
+		send_mouse_locked(static_cast<int8_t>(std::max(-127, std::min(127, scroll_delta))));
 	}
 
 	void KvmInputEngine::type_ascii_text(const std::string &text, int delay_ms)
 	{
-		auto *mcu = m_dev.mcu();
-		if (!mcu)
-			return;
-
 		for (unsigned char chr : text) {
 			if (chr >= s_scancodes.size())
 				continue;
 			const auto &ki = s_scancodes.at(chr);
-			UsbKvmMcu::KeyboardReport report;
-			report.keycode.at(0) = ki.scancode;
-			report.mod = ki.mod;
-			try {
-				if (!mcu->send_report(report))
-					break;
-				if (!mcu->send_report(UsbKvmMcu::KeyboardReport{}))
-					break;
+
+			{
+				std::lock_guard<std::mutex> lk(m_mtx);
+				auto *mcu = m_dev ? m_dev->mcu() : nullptr;
+				if (!mcu)
+					return;
+
+				UsbKvmMcu::KeyboardReport report;
+				report.keycode.at(0) = ki.scancode;
+				report.mod = ki.mod;
+				try {
+					if (!mcu->send_report(report))
+						return;
+					if (!mcu->send_report(UsbKvmMcu::KeyboardReport{}))
+						return;
+				}
+				catch (MsHal::IOError &e) {
+					std::cerr << "IOError typing text: " << e.what() << std::endl;
+					return;
+				}
 			}
-			catch (MsHal::IOError &e) {
-				std::cerr << "IOError typing text: " << e.what() << std::endl;
-				break;
-			}
+
 			if (delay_ms > 0)
 				std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
 		}
@@ -281,16 +341,14 @@ namespace usbkvm {
 	void KvmInputEngine::release_all()
 	{
 		std::lock_guard<std::mutex> lk(m_mtx);
-		m_keys_pressed.clear();
-		m_mod = Mod::NONE;
-		m_buttons_pressed.clear();
+		reset_state_locked();
 		send_keyboard_locked();
 		send_mouse_locked(0);
 	}
 
 	void KvmInputEngine::send_keyboard_locked()
 	{
-		auto *mcu = m_dev.mcu();
+		auto *mcu = m_dev ? m_dev->mcu() : nullptr;
 		if (!mcu)
 			return;
 
@@ -314,7 +372,7 @@ namespace usbkvm {
 
 	void KvmInputEngine::send_mouse_locked(int8_t vscroll)
 	{
-		auto *mcu = m_dev.mcu();
+		auto *mcu = m_dev ? m_dev->mcu() : nullptr;
 		if (!mcu)
 			return;
 

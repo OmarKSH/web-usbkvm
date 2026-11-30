@@ -48,9 +48,243 @@ namespace {
 	static ssize_t send_socket(socket_t s, const void *buf, size_t len) { return ::send(s, buf, len, 0); }
 #endif
 
-} // namespace
+	struct HidEndpointCandidate {
+		std::string path;
+		std::string product;
+		std::string manufacturer;
+		std::string serial;
+		int interface_number = -1;
+	};
 
-namespace {
+	struct ChosenDeviceSpec {
+		std::string label;
+		std::string device_id;
+		int index = 0;
+	};
+
+	static std::string wide_to_utf8(const wchar_t *ws)
+	{
+		if (!ws || !*ws) return {};
+		gchar *utf8 = g_utf16_to_utf8(reinterpret_cast<const gunichar2 *>(ws), -1, nullptr, nullptr, nullptr);
+		if (!utf8) return {};
+		std::string out(utf8);
+		g_free(utf8);
+		return out;
+	}
+
+	static std::string to_lower(std::string s)
+	{
+		for (char &c : s) {
+			c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+		}
+		return s;
+	}
+
+	static std::vector<HidEndpointCandidate> enumerate_hid_endpoints()
+	{
+		hid_device_info *devs = hid_enumerate(0x534d, 0x2109);
+		std::vector<HidEndpointCandidate> out;
+		std::set<std::string> seen_paths;
+
+		for (hid_device_info *cur = devs; cur != nullptr; cur = cur->next) {
+			if (!cur->path || !*cur->path) continue;
+			std::string path(cur->path);
+			if (!seen_paths.insert(path).second) continue;
+
+			HidEndpointCandidate cand;
+			cand.path = std::move(path);
+			cand.product = wide_to_utf8(cur->product_string);
+			cand.manufacturer = wide_to_utf8(cur->manufacturer_string);
+			cand.serial = wide_to_utf8(cur->serial_number);
+			cand.interface_number = cur->interface_number;
+			out.push_back(std::move(cand));
+		}
+
+		hid_free_enumeration(devs);
+		return out;
+	}
+
+	// Resolves the HID endpoint path for the device chosen by the UI.
+	static bool resolve_hid_endpoint_for_device(const ChosenDeviceSpec &spec, HidEndpointCandidate &resolved)
+	{
+		auto candidates = enumerate_hid_endpoints();
+		if (candidates.empty()) {
+			return false;
+		}
+
+		std::string lower_label = to_lower(spec.label);
+		int best_score = -1000000;
+		size_t best_idx = 0;
+
+		for (size_t i = 0; i < candidates.size(); ++i) {
+			const auto &c = candidates[i];
+			int score = 0;
+
+			// Prefer MCU / control interface when multiple HID interfaces exist per USBKVM.
+			if (c.interface_number == 0) score += 15;
+			else if (c.interface_number > 0) score += 5;
+
+			if (!c.serial.empty() && !lower_label.empty()) {
+				std::string lower_serial = to_lower(c.serial);
+				if (lower_label.find(lower_serial) != std::string::npos) {
+					score += 200;
+				}
+			}
+
+			if (!c.product.empty() && !lower_label.empty()) {
+				std::string lower_prod = to_lower(c.product);
+				if (lower_label.find(lower_prod) != std::string::npos ||
+					lower_prod.find(lower_label) != std::string::npos) {
+					score += 80;
+				}
+			}
+
+			if (lower_label.find("usbkvm") != std::string::npos &&
+				to_lower(c.product).find("usbkvm") != std::string::npos) {
+				score += 40;
+			}
+
+			if (lower_label.find("ms2109") != std::string::npos) {
+				score += 20;
+			}
+
+			// Tie-breaker: align with the chosen device index when multiple endpoints exist.
+			if (spec.index >= 0) {
+				int dist = std::abs(static_cast<int>(i) - spec.index);
+				score -= dist * 10;
+			}
+
+			if (score > best_score) {
+				best_score = score;
+				best_idx = i;
+			}
+		}
+
+		resolved = candidates[best_idx];
+		return true;
+	}
+
+	class DeviceSessionManager {
+	public:
+		explicit DeviceSessionManager(usbkvm::KvmInputEngine &engine) : m_engine(engine) {}
+
+		struct StatusSnapshot {
+			bool connected = false;
+			std::string chosen_label;
+			std::string resolved_endpoint;
+			std::string version;
+			bool in_bootloader = false;
+			std::string error;
+		};
+
+		StatusSnapshot connect_for_chosen_device(const ChosenDeviceSpec &spec)
+		{
+			std::lock_guard<std::mutex> lk(m_mtx);
+			StatusSnapshot snap;
+			snap.chosen_label = spec.label;
+
+			HidEndpointCandidate endpoint;
+			if (!resolve_hid_endpoint_for_device(spec, endpoint)) {
+				disconnect_locked();
+				snap.error = "No matching USBKVM HID endpoint found (VID 534d, PID 2109)";
+				return snap;
+			}
+			snap.resolved_endpoint = endpoint.path;
+
+			if (m_dev && m_active_endpoint == endpoint.path && m_dev->mcu()) {
+				try {
+					auto info = m_dev->mcu()->get_info();
+					m_chosen_label = spec.label;
+					snap.connected = true;
+					snap.version = info.version;
+					snap.in_bootloader = info.in_bootloader;
+					return snap;
+				} catch (...) {
+					disconnect_locked();
+				}
+			} else {
+				disconnect_locked();
+			}
+
+			try {
+				auto dev = std::make_unique<usbkvm::UsbKvmDevice>(endpoint.path);
+				if (!dev->mcu()) {
+					snap.error = "Failed to initialize USBKVM MCU on endpoint " + endpoint.path;
+					return snap;
+				}
+
+				auto info = dev->mcu()->get_info();
+				if (info.in_bootloader) {
+					dev->mcu()->boot_start_app();
+					std::this_thread::sleep_for(std::chrono::milliseconds(500));
+					info = dev->mcu()->get_info();
+				}
+
+				m_dev = std::move(dev);
+				m_active_endpoint = endpoint.path;
+				m_chosen_label = spec.label;
+				m_engine.set_device(m_dev.get());
+
+				snap.connected = true;
+				snap.version = info.version;
+				snap.in_bootloader = info.in_bootloader;
+				std::cout << "Chosen device \"" << m_chosen_label << "\" -> HID endpoint: "
+						  << m_active_endpoint << " (MCU version " << info.version << ")\n";
+			} catch (const std::exception &e) {
+				disconnect_locked();
+				snap.error = e.what();
+			} catch (...) {
+				disconnect_locked();
+				snap.error = "Unknown error opening resolved USBKVM HID endpoint";
+			}
+
+			return snap;
+		}
+
+		StatusSnapshot release_device()
+		{
+			std::lock_guard<std::mutex> lk(m_mtx);
+			disconnect_locked();
+			return StatusSnapshot{};
+		}
+
+		StatusSnapshot status() const
+		{
+			std::lock_guard<std::mutex> lk(m_mtx);
+			StatusSnapshot snap;
+			snap.chosen_label = m_chosen_label;
+			snap.resolved_endpoint = m_active_endpoint;
+			if (m_dev && m_dev->mcu()) {
+				snap.connected = true;
+				try {
+					auto info = m_dev->mcu()->get_info();
+					snap.version = info.version;
+					snap.in_bootloader = info.in_bootloader;
+				} catch (const std::exception &e) {
+					snap.error = e.what();
+				}
+			}
+			return snap;
+		}
+
+	private:
+		void disconnect_locked()
+		{
+			if (!m_active_endpoint.empty()) {
+				std::cout << "Releasing USBKVM HID endpoint: " << m_active_endpoint << "\n";
+			}
+			m_engine.set_device(nullptr);
+			m_dev.reset();
+			m_active_endpoint.clear();
+			m_chosen_label.clear();
+		}
+
+		mutable std::mutex m_mtx;
+		usbkvm::KvmInputEngine &m_engine;
+		std::unique_ptr<usbkvm::UsbKvmDevice> m_dev;
+		std::string m_active_endpoint;
+		std::string m_chosen_label;
+	};
 
 	static std::string ws_accept_key(const std::string &sec_key)
 	{
@@ -66,22 +300,6 @@ namespace {
 		std::string out(b64 ? b64 : "");
 		g_free(b64);
 		return out;
-	}
-
-	static std::string find_usbkvm_hid_path()
-	{
-		hid_device_info *devs = hid_enumerate(0x534d, 0x2109);
-		std::string chosen;
-		for (hid_device_info *cur = devs; cur != nullptr; cur = cur->next) {
-			if (cur->path) {
-				chosen = cur->path;
-				if (cur->product_string && std::wstring(cur->product_string) == L"USBKVM") {
-					break;
-				}
-			}
-		}
-		hid_free_enumeration(devs);
-		return chosen;
 	}
 
 	static std::string extract_str(const std::string &j, const std::string &key)
@@ -146,15 +364,23 @@ namespace {
 		return def;
 	}
 
-	static void handle_msg(usbkvm::KvmInputEngine &engine, const std::string &msg)
+	static void handle_msg(usbkvm::KvmInputEngine &engine, DeviceSessionManager &sessions, const std::string &msg)
 	{
 		std::string type = extract_str(msg, "type");
-		//std::cout << "Message: " << msg << '\n';
-		if (type == "key") {
+		if (type == "select_video_device") {
+			ChosenDeviceSpec spec;
+			spec.label = extract_str(msg, "label");
+			spec.device_id = extract_str(msg, "deviceId");
+			spec.index = extract_int(msg, "index", 0);
+			auto st = sessions.connect_for_chosen_device(spec);
+		} else if (type == "key") {
 			engine.set_key_code(extract_str(msg, "code"), extract_bool(msg, "down", false));
 		} else if (type == "mouse_move") {
 			engine.set_mouse_pos(extract_double(msg, "x", 0.0),
 								 extract_double(msg, "y", 0.0));
+		} else if (type == "mouse_move_rel") {
+			engine.move_mouse_rel(extract_double(msg, "dx", 0.0),
+								  extract_double(msg, "dy", 0.0));
 		} else if (type == "mouse_button") {
 			engine.set_mouse_button(extract_int(msg, "button", 1),
 									extract_bool(msg, "down", false));
@@ -190,7 +416,7 @@ namespace {
 		}
 	}
 
-	static void serve_client(socket_t client_fd, usbkvm::KvmInputEngine &engine)
+	static void serve_client(socket_t client_fd, usbkvm::KvmInputEngine &engine, DeviceSessionManager &sessions)
 	{
 		char req_buf[4096];
 		auto n = recv_socket(client_fd, req_buf, static_cast<int>(sizeof(req_buf) - 1));
@@ -259,11 +485,11 @@ namespace {
 				continue;
 			}
 			if (opcode == 0x1) {
-				handle_msg(engine, payload);
+				handle_msg(engine, sessions, payload);
 			}
 		}
 
-		engine.release_all();
+		engine.release_device_state();
 		close_socket(client_fd);
 	}
 
@@ -274,36 +500,14 @@ int main(int argc, char **argv)
 #ifdef _WIN32
 	WinsockGuard winsock_guard;
 #endif
-	std::string hid_path;
 	int port = 8765;
 	for (int i = 1; i < argc; ++i) {
 		std::string arg = argv[i];
-		if (arg == "--hid-path" && i + 1 < argc) hid_path = argv[++i];
-		else if (arg == "--port" && i + 1 < argc) port = std::stoi(argv[++i]);
+		if (arg == "--port" && i + 1 < argc) port = std::stoi(argv[++i]);
 	}
 
-	if (hid_path.empty()) {
-		hid_path = find_usbkvm_hid_path();
-	}
-	if (hid_path.empty()) {
-		std::cerr << "Could not find USBKVM HID device (VID 534d, PID 2109)\n";
-		return 1;
-	}
-
-	std::cout << "Opening USBKVM at: " << hid_path << "\n";
-	usbkvm::UsbKvmDevice dev(hid_path);
-	while(1) {
-		auto info = dev.mcu()->get_info();
-		if (!info.in_bootloader) {
-			std::cout << "MCU Version: " << info.version << "\n";
-			std::cout << "MCU in bootloader: " << info.in_bootloader << "\n";
-			break;
-		}
-		std::cout << "MCU in bootloader!" << "\n";
-		dev.mcu()->boot_start_app();
-		std::this_thread::sleep_for(std::chrono::milliseconds(500));
-	}
-	usbkvm::KvmInputEngine engine(dev);
+	usbkvm::KvmInputEngine engine(nullptr);
+	DeviceSessionManager sessions(engine);
 
 	socket_t srv = ::socket(AF_INET, SOCK_STREAM, 0);
 	if (srv == kInvalidSocket) {
@@ -312,11 +516,10 @@ int main(int argc, char **argv)
 	}
 #ifdef _WIN32
 	char opt = 1;
-	::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 #else
 	int opt = 1;
-	::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 #endif
+	::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
 	sockaddr_in addr{};
 	addr.sin_family = AF_INET;
@@ -332,7 +535,7 @@ int main(int argc, char **argv)
 	while (true) {
 		socket_t client_fd = ::accept(srv, nullptr, nullptr);
 		if (client_fd != kInvalidSocket) {
-			std::thread(serve_client, client_fd, std::ref(engine)).detach();
+			std::thread(serve_client, client_fd, std::ref(engine), std::ref(sessions)).detach();
 		}
 	}
 }

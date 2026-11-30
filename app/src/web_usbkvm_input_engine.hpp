@@ -10,7 +10,12 @@ namespace usbkvm {
 
 	class KvmInputEngine {
 	public:
-		explicit KvmInputEngine(UsbKvmDevice &dev);
+		explicit KvmInputEngine(UsbKvmDevice *dev = nullptr);
+
+		// Attach or switch the active USBKVM device at runtime (nullptr disconnects)
+		void set_device(UsbKvmDevice *dev);
+		bool has_device() const;
+		void release_device_state();
 
 		void set_key_code(const std::string &code, bool pressed);
 		void clear_keys();
@@ -18,6 +23,7 @@ namespace usbkvm {
 		// Reuses main_window.cpp's button bitmask, normalized x/y (0.0..1.0), and scroll delta (-1/0/+1)
 		void set_mouse_button(int button_num, bool pressed);
 		void set_mouse_pos(double norm_x, double norm_y);
+		void move_mouse_rel(double dx, double dy);
 		void send_scroll(int scroll_delta);
 
 		// Reuses type_window.cpp's s_scancodes ASCII table and press+release report sequence
@@ -29,11 +35,12 @@ namespace usbkvm {
 		using Mod = UsbKvmMcu::KeyboardReport::Modifier;
 		using Btn = UsbKvmMcu::MouseReport::Button;
 
+		void reset_state_locked();
 		void send_keyboard_locked();
 		void send_mouse_locked(int8_t vscroll);
 
-		UsbKvmDevice &m_dev;
-		std::mutex m_mtx;
+		UsbKvmDevice *m_dev = nullptr;
+		mutable std::mutex m_mtx;
 
 		Mod m_mod = Mod::NONE;
 		std::set<uint8_t> m_keys_pressed;

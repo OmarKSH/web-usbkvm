@@ -101,8 +101,8 @@
 </head>
 <body>
   <header>
-    <select id="cameraSelect"></select>
-    <select id="resSelect"></select>
+    <select id="cameraSelect" title="Select capture device"></select>
+    <select id="resSelect" title="Select capture resolution"></select>
     <button id="restartVideoBtn" class="primary">Restart Video</button>
     <label style="font-size:13px; display:flex; align-items:center; gap:5px;">
       <input type="checkbox" id="sharpToggle" checked /> Terminal Sharpen
@@ -208,7 +208,7 @@
           <button id="clipPasteBtn" title="Read from local clipboard and type" class="primary" style="flex:1;">Send Clipboard</button>
           <button id="clearPasteBtn">Clear</button>
         </div>
-        <span class="hint">Click the video canvas to capture keyboard and mouse input.</span>
+        <span class="hint">Choose a video device to bind its HID endpoint, then click the canvas to capture input.</span>
       </div>
     </aside>
   </div>
@@ -233,12 +233,24 @@
     let ws = null;
     function connectWS() {
       ws = new WebSocket(WS_URL);
-      ws.onopen = () => { wsStatus.textContent = "WS: connected"; };
+      ws.onopen = () => { wsStatus.textContent = "WS: connected"; notifyChosenDevice(); };
       ws.onclose = () => { wsStatus.textContent = "WS: disconnected"; setTimeout(connectWS, 1500); };
       ws.onerror = () => { wsStatus.textContent = "WS: error"; };
     }
     function sendMsg(obj) {
       if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+    }
+
+    function notifyChosenDevice() {
+      const idx = cameraSelect.selectedIndex;
+      const opt = idx >= 0 ? cameraSelect.options[idx] : null;
+      if (!opt || !opt.value) return;
+      sendMsg({
+        type: "select_video_device",
+        label: opt.textContent || "",
+        deviceId: opt.value,
+        index: idx
+      });
     }
 
     const gl = canvas.getContext("webgl", { preserveDrawingBuffer: true });
@@ -516,6 +528,7 @@
         await populateSupportedResolutions(newTrack);
       }
       await refreshCams();
+      notifyChosenDevice();
     }
 
     async function refreshCams() {
@@ -539,7 +552,8 @@
         const promptStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
         promptStream.getTracks().forEach(t => t.stop());
         await refreshCams();
-      } else {
+      }
+      if (cameraSelect.value) {
         await probeDeviceResolutions(cameraSelect.value);
         await startOrApplyVideo(true);
       }
@@ -550,6 +564,7 @@
     cameraSelect.addEventListener("change", async () => {
       const id = cameraSelect.value || undefined;
       if (!id) return;
+      notifyChosenDevice();
       await probeDeviceResolutions(id);
       if (rawVideo.srcObject) {
         await startOrApplyVideo(true);
@@ -561,17 +576,6 @@
         await startOrApplyVideo(false);
       }
     });
-
-    function permille(e) {
-      const r = canvas.getBoundingClientRect();
-      const nx = Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
-      const ny = Math.max(0, Math.min(1, (e.clientY - r.top) / Math.max(1, r.height)));
-      if (rotationDeg === 90) return { x: ny, y: 1 - nx };
-      if (rotationDeg === 180) return { x: 1 - nx, y: 1 - ny };
-      if (rotationDeg === 270) return { x: 1 - ny, y: nx };
-      const x = nx, y = ny;
-      return { x, y };
-    }
 
     const latchedCodes = new Set();
     const MOD_NAMES = {
@@ -608,10 +612,6 @@
       });
     });
 
-    function mapMouseButton(domButton) {
-      const map = { 0: 1, 1: 2, 2: 3, 3: 8, 4: 9 };
-      return map[domButton] ?? (domButton + 1);
-    }
 
     function syncFocusBadge() {
       const focused = document.activeElement === canvas;
@@ -637,10 +637,23 @@
         clearLatchedModifiers();
       }
     });
+
+    function permille(e) {
+      const r = canvas.getBoundingClientRect();
+      const nx = Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
+      const ny = Math.max(0, Math.min(1, (e.clientY - r.top) / Math.max(1, r.height)));
+      if (rotationDeg === 90) return { x: ny, y: 1 - nx };
+      if (rotationDeg === 180) return { x: 1 - nx, y: 1 - ny };
+      if (rotationDeg === 270) return { x: 1 - ny, y: nx };
+      return { x: nx, y: ny };
+    }
     canvas.addEventListener("mousemove", (e) => sendMsg({ type: "mouse_move", ...permille(e) }));
+
+    function mapMouseButton(domButton) { return [ 1, 2, 3, 8, 9 ][domButton] ?? (domButton + 1); }
     canvas.addEventListener("mousedown", (e) => { e.preventDefault(); sendMsg({ type: "mouse_button", button: mapMouseButton(e.button), down: true }); });
     canvas.addEventListener("mouseup", (e) => { e.preventDefault(); sendMsg({ type: "mouse_button", button: mapMouseButton(e.button), down: false }); });
     canvas.addEventListener("wheel", (e) => { e.preventDefault(); sendMsg({ type: "mouse_wheel", delta: Math.sign(-e.deltaY) }); }, { passive: false });
+
     canvas.addEventListener("focus", syncFocusBadge);
     canvas.addEventListener("blur", syncFocusBadge);
     window.addEventListener("blur", () => { latchedCodes.clear(); syncLatchedUI(); sendMsg({ type: "release_all" }); });
