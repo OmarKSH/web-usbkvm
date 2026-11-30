@@ -1,3 +1,5 @@
+> **Note:** This fork adds a web UI interface and leaves everything else unchanged.
+
 USBKVM
 ======
 
